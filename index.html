@@ -5,11 +5,12 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Шары руками</title>
 <style>
-html,body{margin:0;height:100%;overflow:hidden;background:#0b0d17;font:16px system-ui,sans-serif;color:#fff}
+html,body{margin:0;height:100%;overflow:hidden;background:#01060d;font:16px ui-monospace,Menlo,Consolas,monospace;color:#bff4ff}
 canvas{display:block;width:100vw;height:100vh}
-#ui{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:#0b0d17e6;text-align:center;padding:24px}
+#ui{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:radial-gradient(circle,#06243acc,#01060df2);text-align:center;padding:24px}
 #ui[hidden]{display:none}
-button{font:600 18px system-ui;padding:14px 32px;border:0;border-radius:40px;background:#7c5cff;color:#fff;cursor:pointer}
+h1{margin:0;letter-spacing:.3em;font-weight:400;text-shadow:0 0 18px #2fd8ff}
+button{font:600 18px ui-monospace,monospace;letter-spacing:.1em;padding:14px 32px;border:1px solid #5fe6ff;border-radius:4px;background:#5fe6ff1f;color:#dffaff;box-shadow:0 0 22px #2fd8ff66;cursor:pointer}
 button:disabled{opacity:.5}
 #hint{position:fixed;left:0;right:0;bottom:14px;text-align:center;text-shadow:0 1px 4px #000;pointer-events:none}
 </style>
@@ -17,7 +18,7 @@ button:disabled{opacity:.5}
 <body>
 <canvas id="c"></canvas>
 <div id="ui">
-  <h1>Шары руками</h1>
+  <h1>ГОЛОСФЕРЫ</h1>
   <p>Щипок (большой + указательный) берёт шар.<br>Щипок двумя руками растягивает и сжимает его.<br>Два щипка в пустом месте создают новый шар.<br>R: начать заново.</p>
   <button id="go">Включить камеру</button>
   <p id="msg">Видео никуда не отправляется, всё считается в браузере.</p>
@@ -36,10 +37,26 @@ let W = 0, H = 0, balls = [], hands = [], resize = null;
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-const newBall = (x, y, r, hue) => ({x, y, r, hue, vx: (Math.random() - .5) * 60, vy: (Math.random() - .5) * 60});
+const ease = (rate, dt) => 1 - Math.exp(-rate * dt);
+const limit = r => clamp(r, 30, Math.min(W, H) * .42);
+const newBall = (x, y, r, hue) => ({x, y, r, tr: r, hue, spin: Math.random() * 6, tilt: .4, born: 0, vx: (Math.random() - .5) * 50, vy: (Math.random() - .5) * 50});
+
+// One Euro filter: strong smoothing when a point rests, almost no lag when it moves fast.
+function smooth(prev, raw, dt) {
+  const alpha = hz => 1 / (1 + 1 / (2 * Math.PI * hz * dt));
+  return raw.map((p, i) => {
+    const q = prev[i], out = {};
+    for (const k of ['x', 'y']) {
+      const speed = q['d' + k] + alpha(1) * ((p[k] - q[k]) / dt - q['d' + k]);
+      out[k] = q[k] + alpha(1.4 + .012 * Math.abs(speed)) * (p[k] - q[k]);
+      out['d' + k] = speed;
+    }
+    return out;
+  });
+}
 
 function reset() {
-  balls = [newBall(W * .25, H * .45, 70, 260), newBall(W * .5, H * .3, 55, 190), newBall(W * .75, H * .5, 90, 330)];
+  balls = [newBall(W * .25, H * .48, 90, 190), newBall(W * .52, H * .36, 70, 205), newBall(W * .76, H * .54, 110, 38)];
   resize = null; hands.forEach(h => h.ball = null);
 }
 function fit() {
@@ -58,21 +75,25 @@ function toScreen(lm) {
 }
 
 // Match detections to the hands of the previous frame by position, so a grab stays with its hand.
-function track(list) {
+// A hand that vanishes for a few frames is kept, so a tracking glitch does not drop the ball.
+function track(list, dt = 1 / 30) {
   const old = hands.slice();
-  hands = list.map(pts => {
+  const seen = list.map(raw => {
     let best = -1, bd = 250;
-    old.forEach((h, i) => { const d = dist(h.pts[0], pts[0]); if (d < bd) { bd = d; best = i; } });
-    const h = best >= 0 ? old.splice(best, 1)[0] : {pinch: false, ball: null, at: null};
-    h.pts = pts;
-    const ratio = dist(pts[4], pts[8]) / (dist(pts[0], pts[9]) || 1);
+    old.forEach((h, i) => { const d = dist(h.pts[0], raw[0]); if (d < bd) { bd = d; best = i; } });
+    const h = best >= 0 ? old.splice(best, 1)[0] : {pinch: false, ball: null, pts: raw.map(p => ({x: p.x, y: p.y, dx: 0, dy: 0})), open: 0};
+    h.pts = smooth(h.pts, raw, dt); h.lost = 0;
+    const pts = h.pts, ratio = dist(pts[4], pts[8]) / (dist(pts[0], pts[9]) || 1);
     const was = h.pinch;
-    h.pinch = was ? ratio < .5 : ratio < .32;   // hysteresis: no flicker at the threshold
+    if (ratio < .34) { h.pinch = true; h.open = 0; }
+    else if (ratio > .52 && ++h.open >= 3) h.pinch = false;   // three open frames in a row before letting go
     h.started = h.pinch && !was;
     h.at = {x: (pts[4].x + pts[8].x) / 2, y: (pts[4].y + pts[8].y) / 2};
     if (!h.pinch) h.ball = null;
     return h;
   });
+  for (const h of old) if ((h.lost = (h.lost || 0) + dt) < .2) seen.push(h);
+  hands = seen.slice(0, 2);
 }
 
 function step(dt) {
@@ -85,58 +106,138 @@ function step(dt) {
   if (pinching.length === 2) {
     const [a, b] = pinching, d = Math.max(dist(a.at, b.at), 40);
     let ball = a.ball || b.ball;
-    if (!ball) { ball = newBall(0, 0, clamp(d / 2, 20, Math.min(W, H) * .45), Math.random() * 360); balls.push(ball); if (balls.length > 12) balls.shift(); }
+    if (!ball) { ball = newBall((a.at.x + b.at.x) / 2, (a.at.y + b.at.y) / 2, limit(d / 2), Math.random() < .25 ? 38 : 180 + Math.random() * 40); ball.r = 4; balls.push(ball); if (balls.length > 10) balls.shift(); }
     a.ball = b.ball = ball;
-    if (!resize || resize.ball !== ball) resize = {ball, d, r: ball.r};
-    ball.r = clamp(resize.r * d / resize.d, 20, Math.min(W, H) * .45);
+    if (!resize || resize.ball !== ball) resize = {ball, d, r: ball.tr};
+    ball.tr = limit(resize.r * d / resize.d);
   } else resize = null;
 
   const holders = new Map();
   for (const h of pinching) if (h.ball) holders.set(h.ball, [...(holders.get(h.ball) || []), h]);
   for (const b of balls) {
+    b.r += (b.tr - b.r) * ease(12, dt);
+    b.born += dt;
     const hs = holders.get(b);
     if (hs) {
       const x = hs.reduce((s, h) => s + h.at.x, 0) / hs.length, y = hs.reduce((s, h) => s + h.at.y, 0) / hs.length;
-      b.vx = clamp((x - b.x) / dt * .5, -1500, 1500); b.vy = clamp((y - b.y) / dt * .5, -1500, 1500);
-      b.x = x; b.y = y;
+      const nx = b.x + (x - b.x) * ease(16, dt), ny = b.y + (y - b.y) * ease(16, dt);
+      b.vx += (clamp((nx - b.x) / dt, -1600, 1600) - b.vx) * ease(14, dt);
+      b.vy += (clamp((ny - b.y) / dt, -1600, 1600) - b.vy) * ease(14, dt);
+      b.x = nx; b.y = ny;
     } else {
       b.x += b.vx * dt; b.y += b.vy * dt;
-      const k = Math.pow(.5, dt); b.vx *= k; b.vy *= k;
-      if (b.x < b.r) { b.x = b.r; b.vx = Math.abs(b.vx); }
-      if (b.x > W - b.r) { b.x = W - b.r; b.vx = -Math.abs(b.vx); }
-      if (b.y < b.r) { b.y = b.r; b.vy = Math.abs(b.vy); }
-      if (b.y > H - b.r) { b.y = H - b.r; b.vy = -Math.abs(b.vy); }
+      const k = Math.pow(.45, dt); b.vx *= k; b.vy *= k;
+      // soft walls: the sphere is pushed back instead of bouncing sharply
+      const push = ease(6, dt) * 18;
+      if (b.x < b.r) b.vx += (b.r - b.x) * push;
+      if (b.x > W - b.r) b.vx -= (b.x - W + b.r) * push;
+      if (b.y < b.r) b.vy += (b.r - b.y) * push;
+      if (b.y > H - b.r) b.vy -= (b.y - H + b.r) * push;
     }
+    b.spin += dt * (.5 + Math.abs(b.vx) * .004);
+    b.tilt += (clamp(.4 + b.vy * .0012, -.9, 1.2) - b.tilt) * ease(5, dt);
   }
 }
 
-function draw() {
+const TAU = Math.PI * 2;
+function arc(x, y, r, from, len, width, color) {
+  g.strokeStyle = color; g.lineWidth = width; g.beginPath(); g.arc(x, y, r, from, from + len); g.stroke();
+}
+const line = (a, b) => { g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke(); };
+
+// Wireframe globe: latitude and longitude lines rotated and tilted; the far side is dimmer.
+function globe(b, held) {
+  const col = a => `hsla(${b.hue},100%,${held ? 78 : 64}%,${a})`;
+  const cs = Math.cos(b.spin), sn = Math.sin(b.spin), ct = Math.cos(b.tilt), st = Math.sin(b.tilt);
+  const point = (lat, lon) => {
+    const x = Math.cos(lat) * Math.sin(lon), y = Math.sin(lat), z = Math.cos(lat) * Math.cos(lon);
+    const x1 = x * cs + z * sn, z1 = z * cs - x * sn;
+    return {x: b.x + x1 * b.r, y: b.y + (y * ct - z1 * st) * b.r, z: y * st + z1 * ct};
+  };
+  const near = new Path2D(), far = new Path2D();
+  const curve = f => {
+    let p = f(0);
+    for (let i = 1; i <= 32; i++) {
+      const q = f(i / 32), path = p.z + q.z > 0 ? near : far;
+      path.moveTo(p.x, p.y); path.lineTo(q.x, q.y); p = q;
+    }
+  };
+  for (let i = -2; i <= 2; i++) curve(t => point(i * Math.PI / 6, t * TAU));
+  for (let i = 0; i < 6; i++) curve(t => point((t - .5) * Math.PI, i * Math.PI / 3));
+  for (let i = 0; i < 6; i++) curve(t => point((t - .5) * Math.PI, i * Math.PI / 3 + Math.PI));
+  g.lineWidth = 1; g.strokeStyle = col(.16); g.stroke(far);
+  g.lineWidth = 1.3; g.strokeStyle = col(.62); g.stroke(near);
+}
+
+function sphere(b, time) {
+  const held = hands.some(h => h.ball === b), col = a => `hsla(${b.hue},100%,68%,${a})`, r = b.r;
+  const appear = 1 - Math.pow(1 - clamp(b.born / .7, 0, 1), 3);
+  const glow = g.createRadialGradient(b.x, b.y, 0, b.x, b.y, r * 1.5);
+  glow.addColorStop(0, col(held ? .34 : .2)); glow.addColorStop(.62, col(.07)); glow.addColorStop(1, col(0));
+  g.fillStyle = glow; g.beginPath(); g.arc(b.x, b.y, r * 1.5, 0, TAU); g.fill();
+  globe(b, held);
+  const core = r * (.09 + .015 * Math.sin(time * 4 + b.hue));
+  arc(b.x, b.y, core, 0, TAU, 2, col(.95)); arc(b.x, b.y, core * 2.1, -time * 2, 4, 1, col(.6));
+  arc(b.x, b.y, r, 0, TAU * appear, held ? 2.5 : 1.2, col(.9));
+  for (let i = 0; i < 3; i++) arc(b.x, b.y, r * 1.12, time * (held ? 1.6 : .6) + i * TAU / 3, 1.25 * appear, 3, col(.7));
+  arc(b.x, b.y, r * 1.24, -time * .4, 2.2 * appear, 1, col(.55)); arc(b.x, b.y, r * 1.24, -time * .4 + 3.4, .7 * appear, 6, col(.3));
+  g.strokeStyle = col(.55); g.lineWidth = 1;
+  for (let i = 0; i < 48; i++) {
+    const a = i * TAU / 48 + time * .15, inner = r * 1.3, outer = r * (i % 4 ? 1.33 : 1.38);
+    g.beginPath(); g.moveTo(b.x + Math.cos(a) * inner, b.y + Math.sin(a) * inner); g.lineTo(b.x + Math.cos(a) * outer, b.y + Math.sin(a) * outer); g.stroke();
+  }
+  if (held) {
+    const x = b.x + r * 1.02, y = b.y - r * 1.02;
+    g.strokeStyle = col(.8); g.beginPath(); g.moveTo(b.x + r * .72, b.y - r * .72); g.lineTo(x, y); g.lineTo(x + 112, y); g.stroke();
+    g.fillStyle = col(1); g.font = '13px ui-monospace,monospace';
+    g.fillText(`SIZE ${Math.round(r * 2)}`, x + 6, y - 22);
+    g.fillText(`X ${Math.round(b.x)}  Y ${Math.round(b.y)}`, x + 6, y - 6);
+  }
+}
+
+function draw(time = performance.now() / 1000) {
   g.clearRect(0, 0, W, H);
   const vw = video.videoWidth, vh = video.videoHeight;
   if (vw) {
     const s = Math.max(W / vw, H / vh);
-    g.save(); g.translate(W, 0); g.scale(-1, 1); g.globalAlpha = .55;
+    g.save(); g.translate(W, 0); g.scale(-1, 1); g.globalAlpha = .42;
     g.drawImage(video, (W - vw * s) / 2, (H - vh * s) / 2, vw * s, vh * s);
     g.restore();
   }
-  for (const b of balls) {
-    const held = hands.some(h => h.ball === b);
-    const fill = g.createRadialGradient(b.x - b.r * .35, b.y - b.r * .4, b.r * .05, b.x, b.y, b.r);
-    fill.addColorStop(0, `hsla(${b.hue},100%,92%,.95)`);
-    fill.addColorStop(.45, `hsla(${b.hue},90%,62%,.75)`);
-    fill.addColorStop(1, `hsla(${b.hue},90%,35%,.65)`);
-    g.save(); g.shadowColor = `hsl(${b.hue},100%,60%)`; g.shadowBlur = held ? 50 : 20;
-    g.fillStyle = fill; g.beginPath(); g.arc(b.x, b.y, b.r, 0, 7); g.fill();
-    if (held) { g.lineWidth = 3; g.strokeStyle = '#fff'; g.stroke(); }
-    g.restore();
+  g.fillStyle = '#03182a80'; g.fillRect(0, 0, W, H);
+  g.save(); g.globalCompositeOperation = 'lighter';
+
+  g.fillStyle = '#5fe6ff22';
+  for (let x = 24; x < W; x += 48) for (let y = 24; y < H; y += 48) g.fillRect(x, y, 1.5, 1.5);
+  g.fillStyle = '#5fe6ff0c'; g.fillRect(0, (time * 90) % (H + 120) - 60, W, 2);
+  g.strokeStyle = '#5fe6ffaa'; g.lineWidth = 2;
+  for (const [x, y, dx, dy] of [[14, 14, 1, 1], [W - 14, 14, -1, 1], [14, H - 14, 1, -1], [W - 14, H - 14, -1, -1]]) {
+    g.beginPath(); g.moveTo(x + 46 * dx, y); g.lineTo(x, y); g.lineTo(x, y + 46 * dy); g.stroke();
+  }
+  g.fillStyle = '#8eefff'; g.font = '13px ui-monospace,monospace';
+  g.fillText(`SYSTEM ONLINE  //  HANDS ${hands.length}  //  OBJECTS ${balls.length}`, 28, 40);
+
+  for (const b of balls) sphere(b, time);
+
+  const pinching = hands.filter(h => h.pinch);
+  if (pinching.length === 2 && resize) {
+    const [a, c] = pinching;
+    g.strokeStyle = '#8eefff'; g.lineWidth = 1.5; g.setLineDash([10, 8]); g.lineDashOffset = -time * 60; line(a.at, c.at); g.setLineDash([]);
+    g.fillStyle = '#dffaff'; g.fillText(`${Math.round(resize.ball.r / resize.r * 100)}%`, (a.at.x + c.at.x) / 2 - 16, (a.at.y + c.at.y) / 2 - 12);
   }
   for (const h of hands) {
-    g.strokeStyle = '#ffffff99'; g.lineWidth = 2; g.beginPath();
+    g.strokeStyle = '#5fe6ff55'; g.lineWidth = 1; g.beginPath();
     for (const [a, b] of BONES) { g.moveTo(h.pts[a].x, h.pts[a].y); g.lineTo(h.pts[b].x, h.pts[b].y); }
     g.stroke();
-    g.fillStyle = h.pinch ? '#ffe45c' : '#ffffffaa';
-    g.beginPath(); g.arc(h.at.x, h.at.y, h.pinch ? 12 : 6, 0, 7); g.fill();
+    g.fillStyle = '#bff4ff';
+    for (const p of h.pts) { g.beginPath(); g.arc(p.x, p.y, 2.2, 0, TAU); g.fill(); }
+    for (const i of [4, 8, 12, 16, 20]) arc(h.pts[i].x, h.pts[i].y, 8, time * 2 + i, 4.5, 1.2, '#5fe6ffcc');
+    const col = h.pinch ? '#ffd27a' : '#5fe6ff';
+    for (let i = 0; i < 3; i++) arc(h.at.x, h.at.y, h.pinch ? 14 : 22, (h.pinch ? 4 : 1.2) * time + i * TAU / 3, 1.3, 2.5, col);
+    const palm = h.pts[9], size = dist(h.pts[0], h.pts[9]) * .42;
+    arc(palm.x, palm.y, size, -time, 4.4, 1, '#5fe6ff88'); arc(palm.x, palm.y, size * .7, time * 1.7, 2.6, 3, '#5fe6ff55');
   }
+  g.restore();
 }
 
 const ui = document.getElementById('ui'), go = document.getElementById('go'), msg = document.getElementById('msg');
@@ -156,8 +257,11 @@ go.onclick = async () => {
     let last = -1, prev = performance.now();
     const loop = now => {
       const dt = clamp((now - prev) / 1000, .001, .05); prev = now;
-      if (video.currentTime !== last) { last = video.currentTime; track(model.detectForVideo(video, now).landmarks.map(toScreen)); }
-      step(dt); draw();
+      if (video.currentTime !== last) {
+        const gap = last < 0 ? 1 / 30 : clamp(video.currentTime - last, .01, .1); last = video.currentTime;
+        track(model.detectForVideo(video, now).landmarks.map(toScreen), gap);
+      }
+      step(dt); draw(now / 1000);
       requestAnimationFrame(loop);
     };
     requestAnimationFrame(loop);
