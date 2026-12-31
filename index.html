@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Шары руками</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#0b0d17;font:16px system-ui,sans-serif;color:#fff}
+canvas{display:block;width:100vw;height:100vh}
+#ui{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:#0b0d17e6;text-align:center;padding:24px}
+#ui[hidden]{display:none}
+button{font:600 18px system-ui;padding:14px 32px;border:0;border-radius:40px;background:#7c5cff;color:#fff;cursor:pointer}
+button:disabled{opacity:.5}
+#hint{position:fixed;left:0;right:0;bottom:14px;text-align:center;text-shadow:0 1px 4px #000;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <h1>Шары руками</h1>
+  <p>Щипок (большой + указательный) берёт шар.<br>Щипок двумя руками растягивает и сжимает его.<br>Два щипка в пустом месте создают новый шар.<br>R: начать заново.</p>
+  <button id="go">Включить камеру</button>
+  <p id="msg">Видео никуда не отправляется, всё считается в браузере.</p>
+</div>
+<div id="hint"></div>
+<script type="module">
+const VER = '1.5.0';
+const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}`;
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+
+const canvas = document.getElementById('c'), g = canvas.getContext('2d');
+const video = document.createElement('video');
+video.muted = true; video.playsInline = true;
+let W = 0, H = 0, balls = [], hands = [], resize = null;
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const newBall = (x, y, r, hue) => ({x, y, r, hue, vx: (Math.random() - .5) * 60, vy: (Math.random() - .5) * 60});
+
+function reset() {
+  balls = [newBall(W * .25, H * .45, 70, 260), newBall(W * .5, H * .3, 55, 190), newBall(W * .75, H * .5, 90, 330)];
+  resize = null; hands.forEach(h => h.ball = null);
+}
+function fit() {
+  const d = devicePixelRatio || 1;
+  W = innerWidth; H = innerHeight;
+  canvas.width = W * d; canvas.height = H * d; g.setTransform(d, 0, 0, d, 0, 0);
+}
+addEventListener('resize', fit);
+addEventListener('keydown', e => { if (e.code === 'KeyR') reset(); });
+fit(); reset();
+
+// Normalized landmarks -> screen pixels, mirrored, matching the "cover" crop of the video.
+function toScreen(lm) {
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720, s = Math.max(W / vw, H / vh);
+  return lm.map(p => ({x: W / 2 - (p.x - .5) * vw * s, y: H / 2 + (p.y - .5) * vh * s}));
+}
+
+// Match detections to the hands of the previous frame by position, so a grab stays with its hand.
+function track(list) {
+  const old = hands.slice();
+  hands = list.map(pts => {
+    let best = -1, bd = 250;
+    old.forEach((h, i) => { const d = dist(h.pts[0], pts[0]); if (d < bd) { bd = d; best = i; } });
+    const h = best >= 0 ? old.splice(best, 1)[0] : {pinch: false, ball: null, at: null};
+    h.pts = pts;
+    const ratio = dist(pts[4], pts[8]) / (dist(pts[0], pts[9]) || 1);
+    const was = h.pinch;
+    h.pinch = was ? ratio < .5 : ratio < .32;   // hysteresis: no flicker at the threshold
+    h.started = h.pinch && !was;
+    h.at = {x: (pts[4].x + pts[8].x) / 2, y: (pts[4].y + pts[8].y) / 2};
+    if (!h.pinch) h.ball = null;
+    return h;
+  });
+}
+
+function step(dt) {
+  for (const h of hands) if (h.started) {
+    const held = hands.find(o => o !== h && o.ball)?.ball;
+    h.ball = [...balls].reverse().find(b => dist(b, h.at) < b.r + 30) || held || null;
+    h.started = false;
+  }
+  const pinching = hands.filter(h => h.pinch);
+  if (pinching.length === 2) {
+    const [a, b] = pinching, d = Math.max(dist(a.at, b.at), 40);
+    let ball = a.ball || b.ball;
+    if (!ball) { ball = newBall(0, 0, clamp(d / 2, 20, Math.min(W, H) * .45), Math.random() * 360); balls.push(ball); if (balls.length > 12) balls.shift(); }
+    a.ball = b.ball = ball;
+    if (!resize || resize.ball !== ball) resize = {ball, d, r: ball.r};
+    ball.r = clamp(resize.r * d / resize.d, 20, Math.min(W, H) * .45);
+  } else resize = null;
+
+  const holders = new Map();
+  for (const h of pinching) if (h.ball) holders.set(h.ball, [...(holders.get(h.ball) || []), h]);
+  for (const b of balls) {
+    const hs = holders.get(b);
+    if (hs) {
+      const x = hs.reduce((s, h) => s + h.at.x, 0) / hs.length, y = hs.reduce((s, h) => s + h.at.y, 0) / hs.length;
+      b.vx = clamp((x - b.x) / dt * .5, -1500, 1500); b.vy = clamp((y - b.y) / dt * .5, -1500, 1500);
+      b.x = x; b.y = y;
+    } else {
+      b.x += b.vx * dt; b.y += b.vy * dt;
+      const k = Math.pow(.5, dt); b.vx *= k; b.vy *= k;
+      if (b.x < b.r) { b.x = b.r; b.vx = Math.abs(b.vx); }
+      if (b.x > W - b.r) { b.x = W - b.r; b.vx = -Math.abs(b.vx); }
+      if (b.y < b.r) { b.y = b.r; b.vy = Math.abs(b.vy); }
+      if (b.y > H - b.r) { b.y = H - b.r; b.vy = -Math.abs(b.vy); }
+    }
+  }
+}
+
+function draw() {
+  g.clearRect(0, 0, W, H);
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (vw) {
+    const s = Math.max(W / vw, H / vh);
+    g.save(); g.translate(W, 0); g.scale(-1, 1); g.globalAlpha = .55;
+    g.drawImage(video, (W - vw * s) / 2, (H - vh * s) / 2, vw * s, vh * s);
+    g.restore();
+  }
+  for (const b of balls) {
+    const held = hands.some(h => h.ball === b);
+    const fill = g.createRadialGradient(b.x - b.r * .35, b.y - b.r * .4, b.r * .05, b.x, b.y, b.r);
+    fill.addColorStop(0, `hsla(${b.hue},100%,92%,.95)`);
+    fill.addColorStop(.45, `hsla(${b.hue},90%,62%,.75)`);
+    fill.addColorStop(1, `hsla(${b.hue},90%,35%,.65)`);
+    g.save(); g.shadowColor = `hsl(${b.hue},100%,60%)`; g.shadowBlur = held ? 50 : 20;
+    g.fillStyle = fill; g.beginPath(); g.arc(b.x, b.y, b.r, 0, 7); g.fill();
+    if (held) { g.lineWidth = 3; g.strokeStyle = '#fff'; g.stroke(); }
+    g.restore();
+  }
+  for (const h of hands) {
+    g.strokeStyle = '#ffffff99'; g.lineWidth = 2; g.beginPath();
+    for (const [a, b] of BONES) { g.moveTo(h.pts[a].x, h.pts[a].y); g.lineTo(h.pts[b].x, h.pts[b].y); }
+    g.stroke();
+    g.fillStyle = h.pinch ? '#ffe45c' : '#ffffffaa';
+    g.beginPath(); g.arc(h.at.x, h.at.y, h.pinch ? 12 : 6, 0, 7); g.fill();
+  }
+}
+
+const ui = document.getElementById('ui'), go = document.getElementById('go'), msg = document.getElementById('msg');
+go.onclick = async () => {
+  go.disabled = true;
+  try {
+    msg.textContent = 'Разрешите доступ к камере…';
+    video.srcObject = await navigator.mediaDevices.getUserMedia({video: {width: 1280, height: 720, facingMode: 'user'}});
+    await video.play();
+    msg.textContent = 'Загружаю модель руки, около 8 МБ…';
+    const {FilesetResolver, HandLandmarker} = await import(`${CDN}/vision_bundle.mjs`);
+    const files = await FilesetResolver.forVisionTasks(`${CDN}/wasm`);
+    const make = delegate => HandLandmarker.createFromOptions(files, {baseOptions: {modelAssetPath: MODEL, delegate}, runningMode: 'VIDEO', numHands: 2});
+    const model = await make('GPU').catch(() => make('CPU'));
+    ui.hidden = true;
+    document.getElementById('hint').textContent = 'Щипок берёт шар · две руки меняют размер · R заново';
+    let last = -1, prev = performance.now();
+    const loop = now => {
+      const dt = clamp((now - prev) / 1000, .001, .05); prev = now;
+      if (video.currentTime !== last) { last = video.currentTime; track(model.detectForVideo(video, now).landmarks.map(toScreen)); }
+      step(dt); draw();
+      requestAnimationFrame(loop);
+    };
+    requestAnimationFrame(loop);
+  } catch (e) {
+    console.error(e);
+    ui.hidden = false; go.disabled = false;
+    msg.textContent = 'Не получилось: ' + e.message;
+  }
+};
+window.__test = {track, step, draw, get balls() { return balls; }};
+</script>
+</body>
+</html>
