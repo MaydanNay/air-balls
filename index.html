@@ -19,7 +19,7 @@ button:disabled{opacity:.5}
 <canvas id="c"></canvas>
 <div id="ui">
   <h1>ГОЛОСФЕРЫ</h1>
-  <p>Щипок (большой + указательный) берёт шар.<br>Щипок двумя руками растягивает и сжимает его.<br>Два щипка в пустом месте создают новый шар.<br>R: начать заново.</p>
+  <p>Щипок (большой + указательный) берёт шар.<br>Щипок двумя руками растягивает и сжимает его.<br>Два щипка в пустом месте создают новый шар.<br>Сжатый на шаре кулак раздавливает его.<br>Резкий взмах ладонью отбивает.<br>R: начать заново.</p>
   <button id="go">Включить камеру</button>
   <p id="msg">Видео никуда не отправляется, всё считается в браузере.</p>
 </div>
@@ -33,7 +33,7 @@ const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,
 const canvas = document.getElementById('c'), g = canvas.getContext('2d');
 const video = document.createElement('video');
 video.muted = true; video.playsInline = true;
-let W = 0, H = 0, balls = [], hands = [], resize = null;
+let W = 0, H = 0, balls = [], hands = [], resize = null, sparks = [], waves = [];
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -47,9 +47,11 @@ function smooth(prev, raw, dt) {
   return raw.map((p, i) => {
     const q = prev[i], out = {};
     for (const k of ['x', 'y']) {
-      const speed = q['d' + k] + alpha(1) * ((p[k] - q[k]) / dt - q['d' + k]);
-      out[k] = q[k] + alpha(1.4 + .012 * Math.abs(speed)) * (p[k] - q[k]);
+      // speed comes from raw positions: the lag of the filtered point must not count as movement
+      const speed = q['d' + k] + alpha(5) * ((p[k] - q['r' + k]) / dt - q['d' + k]);
+      out[k] = q[k] + alpha(1.4 + .015 * Math.abs(speed)) * (p[k] - q[k]);
       out['d' + k] = speed;
+      out['r' + k] = p[k];
     }
     return out;
   });
@@ -81,12 +83,21 @@ function track(list, dt = 1 / 30) {
   const seen = list.map(raw => {
     let best = -1, bd = 250;
     old.forEach((h, i) => { const d = dist(h.pts[0], raw[0]); if (d < bd) { bd = d; best = i; } });
-    const h = best >= 0 ? old.splice(best, 1)[0] : {pinch: false, ball: null, pts: raw.map(p => ({x: p.x, y: p.y, dx: 0, dy: 0})), open: 0};
+    const h = best >= 0 ? old.splice(best, 1)[0] : {pinch: false, ball: null, pts: raw.map(p => ({x: p.x, y: p.y, dx: 0, dy: 0, rx: p.x, ry: p.y})), open: 0};
     h.pts = smooth(h.pts, raw, dt); h.lost = 0;
     const pts = h.pts, ratio = dist(pts[4], pts[8]) / (dist(pts[0], pts[9]) || 1);
     const was = h.pinch;
     if (ratio < .34) { h.pinch = true; h.open = 0; }
     else if (ratio > .52 && ++h.open >= 3) h.pinch = false;   // three open frames in a row before letting go
+    // Fist: all four finger tips folded back to the palm. It takes priority over a pinch.
+    const reach = i => dist(pts[i], pts[0]) / (dist(pts[0], pts[9]) || 1);
+    const curled = reach(8) < 1.3 && (reach(8) + reach(12) + reach(16) + reach(20)) / 4 < 1.2;
+    h.curl = curled ? (h.curl || 0) + 1 : 0;
+    const wasFist = h.fist;
+    h.fist = h.curl >= 2 || (wasFist && curled);
+    h.crush = h.fist && !wasFist;
+    h.cool = h.fist ? .25 : Math.max(0, (h.cool || 0) - dt);   // an opening fist must not grab by accident
+    if (curled || h.cool) h.pinch = false;
     h.started = h.pinch && !was;
     h.at = {x: (pts[4].x + pts[8].x) / 2, y: (pts[4].y + pts[8].y) / 2};
     if (!h.pinch) h.ball = null;
@@ -96,7 +107,47 @@ function track(list, dt = 1 / 30) {
   hands = seen.slice(0, 2);
 }
 
+function crush(b) {
+  balls.splice(balls.indexOf(b), 1);
+  for (const h of hands) if (h.ball === b) h.ball = null;
+  if (resize && resize.ball === b) resize = null;
+  for (let i = 0; i < 70; i++) {
+    const a = Math.random() * Math.PI * 2, v = 150 + Math.random() * 750, d = b.r * Math.random();
+    sparks.push({x: b.x + Math.cos(a) * d, y: b.y + Math.sin(a) * d, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: .5 + Math.random() * .6, hue: b.hue});
+  }
+  waves.push({x: b.x, y: b.y, r: b.r, hue: b.hue, age: 0});
+}
+
+// A palm or finger tips knock a ball away. Only a real impact counts: a slow approach passes through, so the ball can still be grabbed.
+function hit(b) {
+  for (const h of hands) {
+    if (h.pinch || h.lost) continue;
+    const size = dist(h.pts[0], h.pts[9]);
+    for (const [i, cr] of [[9, size * .6], [8, 16], [12, 16], [20, 16]]) {
+      const p = h.pts[i], d = dist(p, b);
+      if (d >= b.r + cr || !d) continue;
+      const nx = (b.x - p.x) / d, ny = (b.y - p.y) / d;
+      const closing = (b.vx - p.dx) * nx + (b.vy - p.dy) * ny;
+      if (closing > -300) continue;
+      b.vx = clamp(b.vx - 1.8 * closing * nx, -2600, 2600);
+      b.vy = clamp(b.vy - 1.8 * closing * ny, -2600, 2600);
+      b.x = p.x + nx * (b.r + cr); b.y = p.y + ny * (b.r + cr);
+      waves.push({x: p.x + nx * cr, y: p.y + ny * cr, r: 14, hue: b.hue, age: .15});
+      return;
+    }
+  }
+}
+
 function step(dt) {
+  for (const h of hands) if (h.crush) {
+    const palm = h.pts[9];
+    const b = h.ball || [...balls].reverse().find(b => dist(b, palm) < b.r + 40);
+    if (b) crush(b);
+    h.crush = false;
+  }
+  for (const p of sparks) { p.x += p.vx * dt; p.y += p.vy * dt; const k = Math.pow(.08, dt); p.vx *= k; p.vy *= k; p.life -= dt; }
+  sparks = sparks.filter(p => p.life > 0);
+  waves.forEach(w => w.age += dt); waves = waves.filter(w => w.age < .5);
   for (const h of hands) if (h.started) {
     const held = hands.find(o => o !== h && o.ball)?.ball;
     h.ball = [...balls].reverse().find(b => dist(b, h.at) < b.r + 30) || held || null;
@@ -127,12 +178,12 @@ function step(dt) {
     } else {
       b.x += b.vx * dt; b.y += b.vy * dt;
       const k = Math.pow(.45, dt); b.vx *= k; b.vy *= k;
-      // soft walls: the sphere is pushed back instead of bouncing sharply
-      const push = ease(6, dt) * 18;
-      if (b.x < b.r) b.vx += (b.r - b.x) * push;
-      if (b.x > W - b.r) b.vx -= (b.x - W + b.r) * push;
-      if (b.y < b.r) b.vy += (b.r - b.y) * push;
-      if (b.y > H - b.r) b.vy -= (b.y - H + b.r) * push;
+      hit(b);
+      const rx = Math.min(b.r, W / 2), ry = Math.min(b.r, H / 2);
+      if (b.x < rx) { b.x = rx; b.vx = Math.abs(b.vx) * .8; }
+      if (b.x > W - rx) { b.x = W - rx; b.vx = -Math.abs(b.vx) * .8; }
+      if (b.y < ry) { b.y = ry; b.vy = Math.abs(b.vy) * .8; }
+      if (b.y > H - ry) { b.y = H - ry; b.vy = -Math.abs(b.vy) * .8; }
     }
     b.spin += dt * (.5 + Math.abs(b.vx) * .004);
     b.tilt += (clamp(.4 + b.vy * .0012, -.9, 1.2) - b.tilt) * ease(5, dt);
@@ -218,6 +269,14 @@ function draw(time = performance.now() / 1000) {
   g.fillText(`SYSTEM ONLINE  //  HANDS ${hands.length}  //  OBJECTS ${balls.length}`, 28, 40);
 
   for (const b of balls) sphere(b, time);
+  for (const w of waves) {
+    const k = w.age / .5;
+    arc(w.x, w.y, w.r * (1 + k * 1.8), 0, TAU, 5 * (1 - k), `hsla(${w.hue},100%,70%,${1 - k})`);
+  }
+  for (const p of sparks) {
+    g.strokeStyle = `hsla(${p.hue},100%,72%,${Math.min(1, p.life * 2)})`; g.lineWidth = 2;
+    line(p, {x: p.x - p.vx * .035, y: p.y - p.vy * .035});
+  }
 
   const pinching = hands.filter(h => h.pinch);
   if (pinching.length === 2 && resize) {
@@ -232,7 +291,7 @@ function draw(time = performance.now() / 1000) {
     g.fillStyle = '#bff4ff';
     for (const p of h.pts) { g.beginPath(); g.arc(p.x, p.y, 2.2, 0, TAU); g.fill(); }
     for (const i of [4, 8, 12, 16, 20]) arc(h.pts[i].x, h.pts[i].y, 8, time * 2 + i, 4.5, 1.2, '#5fe6ffcc');
-    const col = h.pinch ? '#ffd27a' : '#5fe6ff';
+    const col = h.fist ? '#ff6b5f' : h.pinch ? '#ffd27a' : '#5fe6ff';
     for (let i = 0; i < 3; i++) arc(h.at.x, h.at.y, h.pinch ? 14 : 22, (h.pinch ? 4 : 1.2) * time + i * TAU / 3, 1.3, 2.5, col);
     const palm = h.pts[9], size = dist(h.pts[0], h.pts[9]) * .42;
     arc(palm.x, palm.y, size, -time, 4.4, 1, '#5fe6ff88'); arc(palm.x, palm.y, size * .7, time * 1.7, 2.6, 3, '#5fe6ff55');
@@ -253,7 +312,7 @@ go.onclick = async () => {
     const make = delegate => HandLandmarker.createFromOptions(files, {baseOptions: {modelAssetPath: MODEL, delegate}, runningMode: 'VIDEO', numHands: 2});
     const model = await make('GPU').catch(() => make('CPU'));
     ui.hidden = true;
-    document.getElementById('hint').textContent = 'Щипок берёт шар · две руки меняют размер · R заново';
+    document.getElementById('hint').textContent = 'Щипок берёт · две руки растягивают · кулак давит · ладонь отбивает';
     let last = -1, prev = performance.now();
     const loop = now => {
       const dt = clamp((now - prev) / 1000, .001, .05); prev = now;
